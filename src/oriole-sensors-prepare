@@ -14,15 +14,25 @@ i=0
 while { [ ! -c "$G" ] || [ ! -c "$G.non_wake_up" ]; } && [ "$i" -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
 [ -c "$G" ] || { echo "oriole-sensors: $G is missing" >&2; exit 1; }
 
-# copy the factory calibration (persist/sensors/registry) once; mount persist read-only
+# copy the factory calibration (persist/sensors/registry) once, never writing to persist
 P=/dev/disk/by-partlabel/persist
 if [ ! -d "$K" ] && [ -e "$P" ]; then
+	rm -rf "$K.new"; mkdir -p "$K.new"
 	m=$(mktemp -d)
-	if mount -o ro,noload "$P" "$m"; then
-		mkdir -p "$K.new" && cp "$m"/sensors/registry/*.reg "$K.new"/ && sync && mv "$K.new" "$K" ||
-			echo "oriole-sensors: no factory calibration in persist" >&2
-		umount "$m"
+	if mount -o ro,noload "$P" "$m" 2>/dev/null; then
+		cp "$m"/sensors/registry/*.reg "$K.new"/ 2>/dev/null
+		umount "$m" && rmdir "$m"
+	else
+		# persist can already be mounted read-write in another mount namespace (the fingerprint service does that);
+		# the kernel then refuses a second, read-only mount. debugfs reads the file system without mounting it.
+		debugfs -R "rdump /sensors/registry $m" "$P" >/dev/null 2>&1 && cp "$m"/registry/*.reg "$K.new"/ 2>/dev/null
+		rm -rf "$m"
 	fi
-	rm -rf "$K.new"; rmdir "$m"
+	if ls "$K.new"/*.reg >/dev/null 2>&1; then
+		sync && mv "$K.new" "$K"
+	else
+		echo "oriole-sensors: no factory calibration in persist" >&2
+		rm -rf "$K.new"
+	fi
 fi
 exit 0

@@ -53,6 +53,7 @@ Background, protocol details and measurements are in the main project (in German
 - Google's registry scripts in `/usr/lib/firmware/oriole-sensors/registry` (and `append/`). They come from
   `/vendor/etc/sensors/registry` of the official factory image and are **not** part of this repository;
 - Python 3 with PyGObject, polkit, and the polkit policy of iio-sensor-proxy (`iio-sensor-proxy` must not run).
+- `debugfs` from e2fsprogs, to read the factory calibration when `persist` is already mounted elsewhere.
 
 ## Installation
 
