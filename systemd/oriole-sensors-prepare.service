@@ -1,0 +1,11 @@
+[Unit]
+Description=Pixel 6: AoC channels and factory calibration for the sensors
+# Start late like oriole-audio (no After= on it: together with multi-user.target that would be an ordering cycle);
+# the script waits for the AoC itself.
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/oriole-sensors/oriole-sensors-prepare
+RemainAfterExit=yes
+TimeoutStartSec=120

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Runs before oriole-sensors: wait for the AoC, load the channel drivers, provide the factory calibration.
+# aoc_channel_dev tells the USF service in the AoC about every system suspend (as Android's kernel does); without that
+# message the ACPM firmware crashes after the memory block MIF has been powered down.
+set -u
+G=/dev/acd-com.google.usf; K=/var/lib/oriole-sensors
+
+# wait for the AoC (oriole-audio loads its firmware), at most 60 s
+i=0
+while [ ! -e /proc/asound/card0/id ] && [ "$i" -lt 240 ]; do sleep 0.25; i=$((i + 1)); done
+[ -e /proc/asound/card0/id ] || { echo "oriole-sensors: the AoC is not running" >&2; exit 1; }
+for m in aoc_channel_dev aoc_char_dev aoc_control_dev; do modprobe "$m" || true; done
+i=0
+while { [ ! -c "$G" ] || [ ! -c "$G.non_wake_up" ]; } && [ "$i" -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+[ -c "$G" ] || { echo "oriole-sensors: $G is missing" >&2; exit 1; }
+
+# copy the factory calibration (persist/sensors/registry) once; mount persist read-only
+P=/dev/disk/by-partlabel/persist
+if [ ! -d "$K" ] && [ -e "$P" ]; then
+	m=$(mktemp -d)
+	if mount -o ro,noload "$P" "$m"; then
+		mkdir -p "$K.new" && cp "$m"/sensors/registry/*.reg "$K.new"/ && sync && mv "$K.new" "$K" ||
+			echo "oriole-sensors: no factory calibration in persist" >&2
+		umount "$m"
+	fi
+	rm -rf "$K.new"; rmdir "$m"
+fi
+exit 0

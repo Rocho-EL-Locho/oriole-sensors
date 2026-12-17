@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""oriole-sensors: the AoC sensors for the desktop (Pixel 6).
+
+At start-up it loads the sensor settings into the AoC like Android's sensor HAL, then serves the D-Bus interface
+net.hadess.SensorProxy (normally provided by iio-sensor-proxy) that KWin and Phosh use for screen rotation and automatic
+brightness, plus proximity (screen off at the ear). The AoC computes the orientation itself ("device orientation";
+Android's WindowOrientationListener uses the same sensor) and only reports changes. Ambient light comes from the AoC
+sensor "auto brightness" and is debounced as in Android (ambient_light.py). Linux does not wake up for any sensor, and
+sensors only run while someone has claimed them.
+
+Scripts: /usr/lib/firmware/oriole-sensors/registry (with append/), factory calibration in /var/lib/oriole-sensors (copied
+from the persist partition by oriole-sensors-prepare). Without scripts the service only sets the mark / loaded=1, so that
+the memory interface (MIF) can power down in deep sleep.
+"""
+import glob
+import os
+import signal
+import socket
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import usf  # noqa: E402
+from ambient_light import AmbientLight, sunlight_level  # noqa: E402
+from gi.repository import Gio, GLib, GLibUnix  # noqa: E402
+
+REGISTRY = os.environ.get("SENSOR_REGISTRY", "/usr/lib/firmware/oriole-sensors/registry")
+CALIBRATION = os.environ.get("SENSOR_CALIBRATION", "/var/lib/oriole-sensors")
+NAME, PATH, INTERFACE = "net.hadess.SensorProxy", "/net/hadess/SensorProxy", "net.hadess.SensorProxy"
+ACTION = "net.hadess.SensorProxy.claim-sensor"
+# Android TYPE_DEVICE_ORIENTATION: 0 upright, 1 right edge up, 2 upside down, 3 left edge up
+ORIENTATIONS = {0: "normal", 1: "right-up", 2: "bottom-up", 3: "left-up"}
+T_ORIENTATION = 0x10
+T_PROXIMITY = 3             # TMD3719, reports in cm: 0 = near, 5 = far
+T_BRIGHTNESS = 0x30         # com.google.sensor.auto_brightness, config_displayLightSensorType of the Pixel 6
+NEAR_BELOW = 5.0            # cm, Android's TYPICAL_PROXIMITY_THRESHOLD (DisplayPowerProximityStateController)
+FAR_DELAY = 0.25            # s, PROXIMITY_SENSOR_NEGATIVE_DEBOUNCE_DELAY; "near" applies at once (POSITIVE = 0)
+# sunlight mode of the panel; older kernels of this port call the attribute "sonne"
+SUNLIGHT = ("/sys/bus/mipi-dsi/devices/*/sunlight", "/sys/bus/mipi-dsi/devices/*/sonne")
+SUNLIGHT_RETRY = 30.0       # s
+KWIN_DELAY = 2.0            # KWin waits 2 s after a change and then takes the current value (workspace.cpp)
+
+XML = """<node><interface name="net.hadess.SensorProxy">
+  <property name="HasAccelerometer" type="b" access="read"/>
+  <property name="AccelerometerOrientation" type="s" access="read"/>
+  <property name="AccelerometerTilt" type="s" access="read"/>
+  <property name="HasAmbientLight" type="b" access="read"/>
+  <property name="LightLevelUnit" type="s" access="read"/>
+  <property name="LightLevel" type="d" access="read"/>
+  <property name="HasProximity" type="b" access="read"/>
+  <property name="ProximityNear" type="b" access="read"/>
+  <method name="ClaimAccelerometer"/><method name="ReleaseAccelerometer"/>
+  <method name="ClaimLight"/><method name="ReleaseLight"/>
+  <method name="ClaimProximity"/><method name="ReleaseProximity"/>
+</interface></node>"""
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def ready(*_):
+    """READY=1 to systemd (Type=notify) as soon as we own the bus name."""
+    target = os.environ.get("NOTIFY_SOCKET")
+    if target:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as s:
+            s.sendto(b"READY=1", "\0" + target[1:] if target[0] == "@" else target)
+
+
+def load_registry(k, registry=REGISTRY, calibration=CALIBRATION, wait=time.sleep):
+    """Like SensorHal::LoadRegistry: scripts, append/, persist, then / loaded=1. True = sensors fully loaded."""
+    if k.is_loaded():
+        log("registry was already loaded")
+        return True
+    cdt, mlb = usf.device_id()
+    found = []
+    for folder in (registry, os.path.join(registry, "append"), calibration):
+        if os.path.isdir(folder):
+            found += [(n, usf.without_touch(t)[0]) for n, t in usf.scripts([folder]) if usf.matches(t, cdt, mlb)]
+    if not any("/dev/" in t and not n.startswith(calibration) for n, t in found):
+        log("no matching sensor scripts in %s (CDT 0x%x): only setting the mark" % (registry, cdt))
+        wait(30)            # with an empty sensor list the firmware aborts if the mark comes within the first 20 s
+        k.reg_set("/", loaded=1)
+        return False
+    for name, text in found:
+        k.reg_script(text, cdt, mlb)
+    k.reg_set("/", loaded=1)
+    log("%d scripts loaded (CDT 0x%x): %s" % (len(found), cdt, ", ".join(os.path.basename(n) for n, _ in found)))
+    return True
+
+
+def find_sensor(k, kind, timeout=10.0):
+    """Handle of the sensor; the AoC only creates the sensors after / loaded=1, so wait a little."""
+    deadline = time.monotonic() + timeout
+    while True:
+        for s in k.sensors():
+            if s["type"] == kind:
+                return s["handle"]
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(0.5)
+
+
+class Sensor:
+    """An AoC sensor that only runs while it has clients."""
+
+    def __init__(self, k, name, kind, period_ns):
+        self.k, self.name, self.kind, self.period_ns = k, name, kind, period_ns
+        self.handle = self.sub = None
+        self.clients = {}           # {bus name: watcher}
+
+    def find(self):
+        self.handle = find_sensor(self.k, self.kind)
+        return "%s %s" % (self.name, "handle %d" % self.handle if self.handle is not None else "not present")
+
+    def run(self, on):
+        if self.handle is None or on == (self.sub is not None):
+            return
+        if on:
+            self.sub = self.k.start(self.handle, usf.reporting_mode(self.kind), self.period_ns)
+        else:
+            sub, self.sub = self.sub, None
+            self.k.stop(self.handle, sub)
+
+    def values(self):
+        """{property: value} for D-Bus; None = no value yet."""
+        raise NotImplementedError
+
+    def sample(self, numbers):
+        raise NotImplementedError
+
+
+class Orientation(Sensor):
+    def __init__(self, k):
+        super().__init__(k, "Orientation sensor", T_ORIENTATION, 200_000_000)
+        self.orientation = "undefined"
+
+    def sample(self, numbers):
+        self.orientation = ORIENTATIONS.get(int(numbers[0]), self.orientation)
+
+    def values(self):
+        return {"AccelerometerOrientation": GLib.Variant("s", self.orientation)}
+
+
+class Light(Sensor):
+    """Android's sensor for automatic brightness, debounced like Android's AutomaticBrightnessController."""
+
+    def __init__(self, k):
+        super().__init__(k, "Light sensor", T_BRIGHTNESS, 1_000_000_000)
+        self.controller = self.timer = None
+        self.sunlight, self.sunlight_reason, self.sunlight_timer = 0, None, None
+
+    def run(self, on):
+        if on and self.sub is None:
+            self.controller = AmbientLight(KWIN_DELAY)
+        super().run(on)
+        if not on:
+            self.controller = None
+            self.wake_in(None)
+            self.set_sunlight()
+
+    def sample(self, numbers):
+        self.wake_in(self.controller.sample(time.monotonic(), max(numbers[0], 0.0)))
+        self.set_sunlight()
+
+    def set_sunlight(self, retry=False):
+        """Sunlight mode like Android's HighBrightnessModeController: only with automatic brightness from 10000 lux. The
+        panel only switches it on when the brightness is at the top, only at 90 Hz and within 5 out of 30 minutes. It
+        also ends it by itself; as long as it stays bright, it is therefore requested again every 30 s."""
+        level = sunlight_level(self.controller.lux if self.controller else None)
+        if level == self.sunlight and not retry:
+            return
+        path = next((p for pattern in SUNLIGHT for p in glob.glob(pattern)), None)
+        if path is None:
+            return
+        reason = None
+        try:
+            with open(path, "w") as f:
+                f.write(str(level))
+        except OSError as e:        # EBUSY: time used up, EAGAIN: display not on yet
+            reason = e.strerror
+        if bool(level) != bool(self.sunlight) or (retry and reason != self.sunlight_reason):
+            log("Sunlight mode %s" % ("requested, level %d%s" % (level, ", not possible right now: " + reason if reason
+                                                                 else "") if level else "off"))
+        self.sunlight, self.sunlight_reason = level, reason
+        if self.sunlight_timer is not None and not retry:
+            GLib.source_remove(self.sunlight_timer)
+        self.sunlight_timer = GLib.timeout_add(int(SUNLIGHT_RETRY * 1000), self.sunlight_again) if level else None
+
+    def sunlight_again(self):
+        self.set_sunlight(retry=True)
+        return GLib.SOURCE_REMOVE
+
+    def wake_in(self, delay):
+        if self.timer is not None:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(int(delay * 1000), self.recheck) if delay else None
+
+    def recheck(self):
+        self.timer = None
+        self.wake_in(self.controller.check(time.monotonic()))
+        self.set_sunlight()
+        self.notify()
+        return GLib.SOURCE_REMOVE
+
+    def values(self):
+        lux = self.controller.reported if self.controller else None
+        return {"LightLevel": None if lux is None else GLib.Variant("d", round(lux, 2))}
+
+
+class Proximity(Sensor):
+    """Proximity like Android's DisplayPowerProximityStateController: near at once, far only after 250 ms."""
+
+    def __init__(self, k):
+        super().__init__(k, "Proximity sensor", T_PROXIMITY, 200_000_000)    # SENSOR_DELAY_NORMAL
+        self.near, self.timer = False, None
+
+    def run(self, on):
+        super().run(on)
+        self.far_timer(False)
+        self.near = False
+
+    def far_timer(self, on):
+        if self.timer is not None:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(int(FAR_DELAY * 1000), self.far) if on else None
+
+    def sample(self, numbers):
+        if 0.0 <= numbers[0] < NEAR_BELOW:
+            self.far_timer(False)
+            self.near = True
+        elif self.near and self.timer is None:
+            self.far_timer(True)
+
+    def far(self):
+        self.timer, self.near = None, False
+        self.notify()
+        return GLib.SOURCE_REMOVE
+
+    def values(self):
+        return {"ProximityNear": GLib.Variant("b", self.near)}
+
+
+class Service:
+    def __init__(self, k, orientation, light, proximity):
+        self.k = k
+        self.sensors = {"Accelerometer": orientation, "Light": light, "Proximity": proximity}
+        self.sent = {**orientation.values(), **light.values(), **proximity.values()}
+        light.notify = proximity.notify = self.emit
+        self.bus = None
+        self.loop = GLib.MainLoop()
+        self.error = None
+
+    # --- AoC
+    def readable(self, *_):
+        try:
+            self.k.receive(0)
+            self.dispatch()
+        except (usf.UsfError, OSError) as e:
+            self.stop("AoC: %s" % e)
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def dispatch(self):
+        while self.k.samples:
+            _, sub, _, batch = self.k.samples.pop(0)
+            for s in self.sensors.values():
+                if s.sub is not None and sub == s.sub and batch and batch[-1][2]:
+                    s.sample(batch[-1][2])
+        self.emit()
+
+    def stop(self, reason=None):
+        self.error = reason
+        self.loop.quit()
+
+    # --- D-Bus
+    def emit(self):
+        """Report changes, like iio-sensor-proxy only to the clients that claimed the sensor."""
+        for s in self.sensors.values():
+            new = {n: w for n, w in s.values().items() if self.sent.get(n) != w}
+            self.sent.update(new)
+            new = {n: w for n, w in new.items() if w is not None}
+            if new:
+                v = GLib.Variant("(sa{sv}as)", (INTERFACE, new, []))
+                for client in s.clients:
+                    self.bus.emit_signal(client, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", v)
+
+    def get_property(self, _bus, _sender, _path, _interface, name):
+        """None becomes an error on the bus: better that than 0 lux while nothing has been measured yet."""
+        fixed = {"HasAccelerometer": GLib.Variant("b", self.sensors["Accelerometer"].handle is not None),
+                 "AccelerometerTilt": GLib.Variant("s", "undefined"),
+                 "HasAmbientLight": GLib.Variant("b", self.sensors["Light"].handle is not None),
+                 "LightLevelUnit": GLib.Variant("s", "lux"),
+                 "HasProximity": GLib.Variant("b", self.sensors["Proximity"].handle is not None)}
+        if name in fixed:
+            return fixed[name]
+        return {n: w for s in self.sensors.values() for n, w in s.values().items()}[name]
+
+    def method_call(self, bus, sender, _path, _interface, method, _params, call):
+        """Ask polkit first (only the active session may read sensors), then carry out the call."""
+        def done(b, res):
+            try:
+                allowed = b.call_finish(res).unpack()[0][0]
+            except GLib.Error as e:
+                return call.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Not Authorized: " + e.message)
+            if not allowed:
+                return call.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied",
+                                              "Not Authorized: Sensor claim not allowed")
+            try:
+                self.execute(method, sender)
+            except (usf.UsfError, OSError) as e:
+                call.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(e))
+                return self.stop("AoC: %s" % e)
+            return call.return_value(None)
+        bus.call("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
+                 "org.freedesktop.PolicyKit1.Authority", "CheckAuthorization",
+                 GLib.Variant("((sa{sv})sa{ss}us)", (("system-bus-name", {"name": GLib.Variant("s", sender)}),
+                                                     ACTION, {}, 0, "")),
+                 GLib.VariantType("((bba{ss}))"), Gio.DBusCallFlags.NONE, -1, None, done)
+
+    def execute(self, method, sender):
+        on = method.startswith("Claim")
+        s = self.sensors[method.removeprefix("Claim").removeprefix("Release")]
+        if not on:
+            self.gone(s, sender)
+        elif sender not in s.clients:
+            # answer at once, not only after the first sample: lying flat there is no orientation to report
+            s.clients[sender] = Gio.bus_watch_name_on_connection(
+                self.bus, sender, Gio.BusNameWatcherFlags.NONE, None, lambda _b, n: self.gone(s, n))
+            self.switch(s)
+
+    def gone(self, s, client):
+        watcher = s.clients.pop(client, None)
+        if watcher is not None:
+            Gio.bus_unwatch_name(watcher)
+            self.switch(s)
+
+    def switch(self, s):
+        on = bool(s.clients)
+        if on != (s.sub is not None) and s.handle is not None:
+            log("%s %s" % (s.name, "on" if on else "off"))
+            s.run(on)
+            self.dispatch()
+
+    def start(self, bus):
+        self.bus = bus
+        bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], self.method_call, self.get_property,
+                            None)
+        for fd in self.k.ch.fd:
+            GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.IN | GLib.IOCondition.ERR |
+                                 GLib.IOCondition.HUP, self.readable)
+        Gio.bus_own_name_on_connection(bus, NAME, Gio.BusNameOwnerFlags.NONE, ready,
+                                       lambda *_: self.stop("bus name %s is taken" % NAME))
+
+
+def main():
+    try:
+        k = usf.Client(usf.AocChannel())
+        full = load_registry(k)
+        sensors = Orientation(k), Light(k), Proximity(k)
+        if full:
+            log(", ".join(s.find() for s in sensors))
+    except (usf.UsfError, OSError) as e:
+        print("oriole-sensors: %s" % e, file=sys.stderr)
+        return 1
+    d = Service(k, *sensors)
+    d.start(Gio.bus_get_sync(Gio.BusType.SYSTEM))
+    for s in (signal.SIGTERM, signal.SIGINT):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, s, d.stop)
+    d.loop.run()
+    if d.error:
+        print("oriole-sensors: %s" % d.error, file=sys.stderr)
+        return 1
+    try:
+        for s in sensors:
+            s.run(False)
+    except (usf.UsfError, OSError):
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

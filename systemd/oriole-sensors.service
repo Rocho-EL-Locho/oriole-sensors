@@ -1,0 +1,36 @@
+[Unit]
+Description=Pixel 6: AoC sensors (load settings, net.hadess.SensorProxy)
+# Preparation is a separate service: it needs modprobe and the persist partition, and only afterwards does the channel
+# driver aoc_chan appear in /proc/devices (otherwise DeviceAllow= below would not find it).
+Requires=oriole-sensors-prepare.service
+# multi-user.target must be listed here: otherwise this service would be ordered before it and its preparation after it
+# (an ordering cycle; systemd then silently drops the service at boot).
+After=multi-user.target oriole-sensors-prepare.service dbus.socket polkit.service
+Conflicts=iio-sensor-proxy.service
+
+[Service]
+# not Type=dbus: systemd allows a bus name for one service only, and iio-sensor-proxy.service already has it
+Type=notify
+ExecStart=/usr/lib/oriole-sensors/oriole-sensors
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=90
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+# sunlight mode of the panel (attribute on the DSI device)
+ReadWritePaths=-/sys/devices/platform/soc@0/1c2c0000.dsi
+ProtectControlGroups=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=true
+DevicePolicy=closed
+DeviceAllow=char-aoc_chan rw
+
+[Install]
+WantedBy=multi-user.target
