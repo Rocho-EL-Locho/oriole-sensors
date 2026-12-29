@@ -3,7 +3,7 @@
 
 At start-up it loads the sensor settings into the AoC like Android's sensor HAL, then serves the D-Bus interface
 net.hadess.SensorProxy (normally provided by iio-sensor-proxy) that KWin and Phosh use for screen rotation and automatic
-brightness, plus proximity (screen off at the ear). The AoC computes the orientation itself ("device orientation";
+brightness, plus proximity (screen off at the ear) and, for our own programs, how the phone lies (org.oriole.Tilt). The AoC computes the orientation itself ("device orientation";
 Android's WindowOrientationListener uses the same sensor) and only reports changes. Ambient light comes from the AoC
 sensor "auto brightness" and is debounced as in Android (ambient_light.py). Linux does not wake up for any sensor, and
 sensors only run while someone has claimed them.
@@ -30,6 +30,7 @@ NAME, PATH, INTERFACE = "net.hadess.SensorProxy", "/net/hadess/SensorProxy", "ne
 ACTION = "net.hadess.SensorProxy.claim-sensor"
 # Android TYPE_DEVICE_ORIENTATION: 0 upright, 1 right edge up, 2 upside down, 3 left edge up
 ORIENTATIONS = {0: "normal", 1: "right-up", 2: "bottom-up", 3: "left-up"}
+T_ACCELEROMETER = 1         # m/s², z points out of the screen: about +9.8 lying on its back (Android's axes)
 T_ORIENTATION = 0x10
 T_PROXIMITY = 3             # TMD3719, reports in cm: 0 = near, 5 = far
 T_BRIGHTNESS = 0x30         # com.google.sensor.auto_brightness, config_displayLightSensorType of the Pixel 6
@@ -52,7 +53,10 @@ XML = """<node><interface name="net.hadess.SensorProxy">
   <method name="ClaimAccelerometer"/><method name="ReleaseAccelerometer"/>
   <method name="ClaimLight"/><method name="ReleaseLight"/>
   <method name="ClaimProximity"/><method name="ReleaseProximity"/>
-</interface></node>"""
+</interface>
+<interface name="org.oriole.Tilt"><method name="Claim"/><method name="Release"/></interface></node>"""
+TILT = "org.oriole.Tilt"    # keeps the accelerometer running and AccelerometerTilt up to date; ClaimAccelerometer does not:
+                            # KWin holds that one all day, and the device orientation costs far less
 
 
 def log(text):
@@ -140,6 +144,31 @@ class Orientation(Sensor):
 
     def values(self):
         return {"AccelerometerOrientation": GLib.Variant("s", self.orientation)}
+
+
+class Tilt(Sensor):
+    """how the phone lies, with the words of iio-sensor-proxy; only while someone wants to know"""
+
+    def __init__(self, k):
+        super().__init__(k, "Accelerometer", T_ACCELEROMETER, 100_000_000)
+        self.tilt = "undefined"
+
+    def run(self, on):
+        super().run(on)
+        if not on:
+            self.tilt = "undefined"     # nobody measures any more
+
+    def sample(self, numbers):
+        x, y, z = numbers[:3]
+        g = (x * x + y * y + z * z) ** 0.5
+        if not 7 < g < 13:              # in motion: says nothing about the position
+            return
+        z /= g
+        self.tilt = "face-up" if z > 0.94 else "face-down" if z < -0.94 else "tilted-up" if z > 0.34 else \
+            "tilted-down" if z < -0.34 else "vertical"      # 20 degrees around flat and around upright
+
+    def values(self):
+        return {"AccelerometerTilt": GLib.Variant("s", self.tilt)}
 
 
 class Light(Sensor):
@@ -242,10 +271,10 @@ class Proximity(Sensor):
 
 
 class Service:
-    def __init__(self, k, orientation, light, proximity):
+    def __init__(self, k, orientation, light, proximity, tilt):
         self.k = k
-        self.sensors = {"Accelerometer": orientation, "Light": light, "Proximity": proximity}
-        self.sent = {**orientation.values(), **light.values(), **proximity.values()}
+        self.sensors = {"Accelerometer": orientation, "Light": light, "Proximity": proximity, "Tilt": tilt}
+        self.sent = {n: w for s in self.sensors.values() for n, w in s.values().items()}
         light.notify = proximity.notify = self.emit
         self.bus = None
         self.loop = GLib.MainLoop()
@@ -288,7 +317,6 @@ class Service:
     def get_property(self, _bus, _sender, _path, _interface, name):
         """None becomes an error on the bus: better that than 0 lux while nothing has been measured yet."""
         fixed = {"HasAccelerometer": GLib.Variant("b", self.sensors["Accelerometer"].handle is not None),
-                 "AccelerometerTilt": GLib.Variant("s", "undefined"),
                  "HasAmbientLight": GLib.Variant("b", self.sensors["Light"].handle is not None),
                  "LightLevelUnit": GLib.Variant("s", "lux"),
                  "HasProximity": GLib.Variant("b", self.sensors["Proximity"].handle is not None)}
@@ -296,8 +324,10 @@ class Service:
             return fixed[name]
         return {n: w for s in self.sensors.values() for n, w in s.values().items()}[name]
 
-    def method_call(self, bus, sender, _path, _interface, method, _params, call):
+    def method_call(self, bus, sender, _path, interface, method, _params, call):
         """Ask polkit first (only the active session may read sensors), then carry out the call."""
+        if interface == TILT:
+            method += "Tilt"
         def done(b, res):
             try:
                 allowed = b.call_finish(res).unpack()[0][0]
@@ -344,8 +374,8 @@ class Service:
 
     def start(self, bus):
         self.bus = bus
-        bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], self.method_call, self.get_property,
-                            None)
+        for i in Gio.DBusNodeInfo.new_for_xml(XML).interfaces:
+            bus.register_object(PATH, i, self.method_call, self.get_property, None)
         for fd in self.k.ch.fd:
             GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.IN | GLib.IOCondition.ERR |
                                  GLib.IOCondition.HUP, self.readable)
@@ -357,7 +387,7 @@ def main():
     try:
         k = usf.Client(usf.AocChannel())
         full = load_registry(k)
-        sensors = Orientation(k), Light(k), Proximity(k)
+        sensors = Orientation(k), Light(k), Proximity(k), Tilt(k)
         if full:
             log(", ".join(s.find() for s in sensors))
     except (usf.UsfError, OSError) as e:

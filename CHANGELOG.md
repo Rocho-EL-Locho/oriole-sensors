@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New: `AccelerometerTilt` (`face-up`, `face-down`, `vertical`, `tilted-up`, `tilted-down`, the words of iio-sensor-proxy) for
+  programs that claim it with `org.oriole.Tilt`. The accelerometer only runs meanwhile; `ClaimAccelerometer` still only starts the
+  sensor for the screen rotation. **Not tried on the phone yet**, in particular whether z points out of the screen.
+
 ## 1.0.1 (2026-12-18)
 
 - Fixed: the factory calibration of the sensors was missing on fresh installs. The fingerprint service keeps the

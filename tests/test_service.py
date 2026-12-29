@@ -41,7 +41,7 @@ SCRIPT = "?+0x30000:0xFFFF0000\n+/dev/lsm6dsr/0\nbus_name=i3c0\n+/dev/ftm5/0\nbu
 
 class SensorAoc(test_usf.FakeAoc):
     """Fake AoC with an orientation sensor (type 0x10, handle 54, subscription 7), a light sensor (type 0x30, handle 39,
-    subscription 8) and a proximity sensor (type 3, handle 23, subscription 9)."""
+    subscription 8), a proximity sensor (type 3, handle 23, subscription 9) and an accelerometer (type 1, handle 11, subscription 6)."""
 
     def __init__(self, loaded=False):
         super().__init__()
@@ -69,16 +69,16 @@ class SensorAoc(test_usf.FakeAoc):
             self.scripts.append(t.string(0))
             self.respond(kind, nr)
         elif kind == usf.SENSOR_LIST:
-            v = b.u32s([23, 39, 54])
+            v = b.u32s([11, 23, 39, 54])
             self.respond(kind, nr, b.finish(b.table([(0, "o", v)])))
         elif kind == usf.SENSOR_INFO:
             v = b.string("Sensor")
-            self.respond(kind, nr, b.finish(b.table([(0, "o", v), (1, "i", {54: 0x10, 39: 0x30, 23: 3}[a.scalar(2, "i")])])))
+            self.respond(kind, nr, b.finish(b.table([(0, "o", v), (1, "i", {54: 0x10, 39: 0x30, 23: 3, 11: 1}[a.scalar(2, "i")])])))
         elif kind == usf.START:
             h = a.scalar(2, "i")
             self.on.add(h)
             self.started = (h, non_wakeup, t.scalar(0, "i"))
-            self.respond(kind, nr, usf.with_u32({54: 7, 39: 8, 23: 9}[h]))
+            self.respond(kind, nr, usf.with_u32({54: 7, 39: 8, 23: 9, 11: 6}[h]))
         elif kind == usf.STOP:
             self.on.discard(a.scalar(2, "i"))
             self.respond(kind, nr)
@@ -91,6 +91,10 @@ class SensorAoc(test_usf.FakeAoc):
 
     def shine(self, lux):
         self.rotate(lux, sub=8, kind=0x30)
+
+    def lie(self, x, y, z):
+        self.post.append((1, usf.envelope(usf.SAMPLES, struct.pack("<4IQ3f", 1, 1, 6, 3 << 26 | 1 << 16 | 1, 5, x, y, z))))
+        os.write(self.w, b".")
 
     def approach(self, cm):
         self.rotate(cm, sub=9, kind=3)
@@ -133,10 +137,11 @@ class OnTheBus(unittest.TestCase):
         self.addCleanup(lambda: (p.kill(), p.communicate()))
         self.assertEqual(p.stdout.readline(), b"up\n")
         k = usf.Client(aoc)
-        orientation, light, proximity = svc.Orientation(k), svc.Light(k), svc.Proximity(k)
+        orientation, light, proximity, tilt = svc.Orientation(k), svc.Light(k), svc.Proximity(k), svc.Tilt(k)
+        self.assertEqual(tilt.find(), "Accelerometer handle 11")
         self.assertEqual((orientation.find(), light.find(), proximity.find()),
                          ("Orientation sensor handle 54", "Light sensor handle 39", "Proximity sensor handle 23"))
-        d = svc.Service(k, orientation, light, proximity)
+        d = svc.Service(k, orientation, light, proximity, tilt)
         d.start(self.connection())
         f = threading.Thread(target=d.loop.run, daemon=True)
         f.start()
@@ -183,6 +188,32 @@ class OnTheBus(unittest.TestCase):
             two.close_sync(None)                            # a client disappears without releasing
             self.wait(lambda: not aoc.on)
             self.call(one, "ReleaseAccelerometer")          # releasing more than once does no harm
+
+    def test_tilt(self):
+        aoc, heard = SensorAoc(), []
+        context = GLib.MainContext.new()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.service(aoc)
+            context.push_thread_default()
+            self.addCleanup(context.pop_thread_default)
+            one, two = self.connection(), self.connection()
+            one.signal_subscribe(None, "org.freedesktop.DBus.Properties", "PropertiesChanged", svc.PATH, None, 0, lambda *a: heard.append(a[5].unpack()[1]))
+            self.call(two, "ClaimAccelerometer")            # KWin: does not start it
+            self.assertEqual((aoc.on, self.prop(one, "AccelerometerTilt")), ({54}, "undefined"))
+            self.call(one, "Claim", interface=svc.TILT)
+            self.assertEqual((aoc.on, aoc.started), ({11, 54}, (11, True, usf.CONTINUOUS)))
+            for xyz, expected in (((0, 0, 9.8), "face-up"), ((0.3, 9.6, 1), "vertical"), ((0, 6.9, 6.9), "tilted-up"),
+                                  ((0, -7, -6.8), "tilted-down"), ((0.5, -0.4, -9.7), "face-down")):
+                aoc.lie(*xyz)
+                self.wait(lambda: self.prop(one, "AccelerometerTilt") == expected)
+            aoc.lie(0, 0, 25)                               # shaken: not a position
+            aoc.lie(0, 0, 0.2)                              # falling
+            time.sleep(0.2)
+            self.assertEqual(self.prop(one, "AccelerometerTilt"), "face-down")
+            self.wait(lambda: context.iteration(False) or len(heard) >= 5)
+            self.assertEqual(heard[-1], {"AccelerometerTilt": "face-down"})
+            self.call(one, "Release", interface=svc.TILT)
+            self.assertEqual((aoc.on, self.prop(one, "AccelerometerTilt")), ({54}, "undefined"))
 
     def test_reports_ready_only_with_the_bus_name(self):
         with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
