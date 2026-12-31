@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.1.1 (2026-12-31)
+
+1.1.0 was never published.
 
 - New: `AccelerometerTilt` (`face-up`, `face-down`, `vertical`, `tilted-up`, `tilted-down`, the words of iio-sensor-proxy) for
   programs that claim it with `org.oriole.Tilt`. The accelerometer only runs meanwhile; `ClaimAccelerometer` still only starts the
-  sensor for the screen rotation. **Not tried on the phone yet**, in particular whether z points out of the screen.
+  sensor for the screen rotation. `oriole-gestures` from `oriole-plasma` 1.4.0 uses
+  it to end the ringtone when the phone is turned over. **Not tried on the phone yet**, in particular whether z points out of the screen.
 
 ## 1.0.1 (2026-12-18)
 
